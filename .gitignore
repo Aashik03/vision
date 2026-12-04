@@ -1,0 +1,17 @@
+insightface_data
+.venv
+analytics
+faces
+attendance_by_name.csv
+events.csv
+tracks.csv
+yolo11n.pt
+yolo26n.pt
+yolov8n.pt
+yolov8m.pt
+yolov8s.pt
+detect.py
+detectVideo.py
+trackerFAST.py
+__pycache__
+cvlearn.py

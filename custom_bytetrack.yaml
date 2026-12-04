@@ -1,0 +1,7 @@
+tracker_type: bytetrack
+track_high_thresh: 0.25      # Primary detection threshold
+track_low_thresh: 0.05       # Catch very blurry/low-confidence ball detections
+new_track_thresh: 0.30       # Require slightly stronger confidence before starting a brand-new ID
+track_buffer: 90             # Keep the ball ID alive for 90 frames (~3 sec) when occluded or blurred
+match_thresh: 0.9            # Higher value (0.85–0.95) allows matching even when IoU overlap is very small
+fuse_score: True

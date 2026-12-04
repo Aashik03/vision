@@ -1,0 +1,12 @@
+tracker_type: botsort
+track_high_thresh: 0.25
+track_low_thresh: 0.05
+new_track_thresh: 0.30
+track_buffer: 120
+match_thresh: 0.9
+fuse_score: True
+gmc_method: sparseOptFlow    # Compensates for camera movement
+proximity_thresh: 0.5
+appearance_thresh: 0.25
+with_reid: False           # Uses visual appearance to re-identify objects
+model: auto
