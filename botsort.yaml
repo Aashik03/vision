@@ -1,7 +1,7 @@
 tracker_type: botsort
-track_high_thresh: 0.25
+track_high_thresh: 0.15
 track_low_thresh: 0.05
-new_track_thresh: 0.30
+new_track_thresh: 0.15
 track_buffer: 120
 match_thresh: 0.9
 fuse_score: True

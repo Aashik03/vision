@@ -21,7 +21,7 @@ from ultralytics import YOLO
 # Camera URL: set it once in your shell so the password is not stored in code:
 INPUT = os.environ.get('CAM_URL', 'room.mp4')   # video file or RTSP URL
 ZONES_FILE = 'zones.json'
-REDRAW = True                 # True = draw door & time-spent zones on startup
+REDRAW = False              # True = draw door & time-spent zones on startup
 
 USE_FACES = True
 RECOG_EVERY = 4               # check unnamed tracks every N frames
@@ -30,12 +30,13 @@ REVERIFY_EVERY = 12           # re-check named tracks every N frames to catch ID
 MARGIN = 100                  # px tolerance around the door zone
 MIN_AGE_SEC = 1.8             # seconds a track must live before it is trusted
 LOST_SECONDS = 18.0           # seconds unseen before a person counts as gone (avoid brief pauses)
-START_GRACE_SEC = 8.0         # people seen in the first N seconds are "already inside"
+START_GRACE_SEC = 8.0         # people first seen away from the door in this period are "already inside"
+EXIT_ANYWHERE = False         # False = only count LEFT when lost near the door zone or after crossing out
 
 FACE_THRESH = 0.50            # higher = fewer wrong names
 FACE_VOTES = 3                # matching frames needed in window before a name sticks
 
-YOLO_MODEL = 'yolo26n.pt'     # 'yolov8s.pt' is faster if latency spikes
+YOLO_MODEL = "yolo26n.pt"     # yolov8s.pt is faster if latency spikes
 IMGSZ = 960
 
 DOOR_ZONES = []               # list[np.ndarray]
@@ -220,7 +221,7 @@ def pick_zones(video):
         seen_names.add(final_n)
         dwell_out.append({"name": final_n, "pts": unscale_pts(z["pts"])})
 
-    return {"door": door_out, "dwell": dwell_out}
+    return {"door": door_out, "door_inward": [0.0, 1.0], "dwell": dwell_out}
 
 
 def load_zones(video):
@@ -235,9 +236,13 @@ def load_zones(video):
     if isinstance(data, list):
         door_pts = data
         dwell_map = {f"Zone_{i + 1}": np.array(z, np.int32) for i, z in enumerate(data)}
-        return [np.array(z, np.int32) for z in door_pts], dwell_map
+        door_inward = (0.0, 1.0)
+        return [np.array(z, np.int32) for z in door_pts], dwell_map, door_inward
 
     door_pts = [np.array(z, np.int32) for z in data.get("door", [])]
+    door_inward = np.asarray(data.get("door_inward", (0.0, 1.0)), dtype=float)
+    if door_inward.shape != (2,) or np.linalg.norm(door_inward) == 0:
+        raise ValueError("door_inward must be a non-zero [x, y] direction vector")
     dwell_raw = data.get("dwell", [])
     dwell_map = {}
     if isinstance(dwell_raw, dict):
@@ -250,7 +255,7 @@ def load_zones(video):
             else:
                 dwell_map[f"Zone_{i + 1}"] = np.array(item, np.int32)
 
-    return door_pts, dwell_map
+    return door_pts, dwell_map, door_inward
 
 
 # ================= door & zone logic =================
@@ -303,8 +308,11 @@ def frame_generator(src, live):
 
 def main(tracker_file='botsort.yaml'):
     global DOOR_ZONES, DWELL_ZONES
-    DOOR_ZONES, DWELL_ZONES = load_zones(INPUT)
+    DOOR_ZONES, DWELL_ZONES, door_inward = load_zones(INPUT)
     print(f"Loaded {len(DOOR_ZONES)} door zone(s) and {len(DWELL_ZONES)} time-spent zone(s).")
+    door_center = np.mean(DOOR_ZONES[0], axis=0) if DOOR_ZONES else None
+    door_inward = np.asarray(door_inward, dtype=float)
+    door_inward /= np.linalg.norm(door_inward)
 
     probe = cv2.VideoCapture(INPUT)
     vfps = probe.get(cv2.CAP_PROP_FPS)
@@ -324,6 +332,9 @@ def main(tracker_file='botsort.yaml'):
 
     records, events = {}, []
     names = {}                                            # track id -> person name
+    person_to_tid = {}                                    # person name -> active/primary track id
+    alias_to_tid = {}                                     # tracker tid -> effective record tid
+    next_new_tid = 1
     attendance = {}                                       # name -> {'first': t, 'last': t}
     zone_sec_by_id = defaultdict(lambda: defaultdict(float))    # tid -> {zone_name: sec}
     zone_sec_by_name = defaultdict(lambda: defaultdict(float))  # person -> {zone_name: sec}
@@ -339,17 +350,91 @@ def main(tracker_file='botsort.yaml'):
         events.append((t, tid, label_name, ev, note))
         print(f"[{t}] ID {tid} {label_name} {ev} {note}")
 
+    def alloc_new_tid():
+        nonlocal next_new_tid
+        existing = set(records.keys()) | set(alias_to_tid.keys()) | set(alias_to_tid.values())
+        while next_new_tid in existing:
+            next_new_tid += 1
+        tid_out = next_new_tid
+        next_new_tid += 1
+        return tid_out
+
+    def reassign_to_old_id(tracker_tid, old_tid, person_name, t):
+        """Reassign tracker_tid onto old_tid when an old person re-enters."""
+        if tracker_tid == old_tid and old_tid in records:
+            names[old_tid] = person_name
+            person_to_tid[person_name] = old_tid
+            records[old_tid]['status'] = 'inside'
+            records[old_tid]['left'] = ''
+            records[old_tid]['entered'] = t
+            records[old_tid]['entry_type'] = 'door (old ID)'
+            records[old_tid]['dead'] = False
+            records[old_tid]['exited_door'] = False
+            return old_tid
+
+        if tracker_tid in records and tracker_tid != old_tid:
+            for zname, sec in list(zone_sec_by_id[tracker_tid].items()):
+                if sec > 0:
+                    zone_sec_by_id[old_tid][zname] += sec
+            zone_sec_by_id.pop(tracker_tid, None)
+            if records[tracker_tid]['status'] not in ('merged', 'reassigned'):
+                records[tracker_tid]['status'] = 'reassigned'
+
+        names.pop(tracker_tid, None)
+        if fid:
+            fid.reset(tracker_tid)
+            fid.reset(old_tid)
+
+        alias_to_tid[tracker_tid] = old_tid
+        names[old_tid] = person_name
+        person_to_tid[person_name] = old_tid
+
+        if old_tid not in records:
+            records[old_tid] = dict(
+                born_at=clock(),
+                seen_t=clock(),
+                born_near=True,
+                min_d=0.0,
+                max_d=0.0,
+                prev_d=0.0,
+                initial=False,
+                status='inside',
+                entry_type='door (old ID)',
+                entered=t,
+                left='',
+                last_seen=frame_no,
+                last_pos=(0, 0),
+                dead=False,
+                exited_door=False,
+            )
+        else:
+            records[old_tid].update(
+                status='inside',
+                left='',
+                entered=t,
+                entry_type='door (old ID)',
+                dead=False,
+                exited_door=False,
+            )
+
+        log(t, old_tid, 'REASSIGNED', f"(old ID {old_tid} for {person_name} from tracker ID {tracker_tid})")
+        return old_tid
+
     def assign_name(tid, new_name, t):
         """Bind/update track name and transfer any accumulated per-zone dwell time cleanly."""
         old_name = names.get(tid)
         if old_name == new_name:
+            person_to_tid[new_name] = tid
             return
         id_zones = zone_sec_by_id[tid]
         if old_name:
             for zname, sec in id_zones.items():
                 if sec > 0:
                     zone_sec_by_name[old_name][zname] = max(0.0, zone_sec_by_name[old_name][zname] - sec)
+            if person_to_tid.get(old_name) == tid:
+                person_to_tid.pop(old_name, None)
         names[tid] = new_name
+        person_to_tid[new_name] = tid
         for zname, sec in id_zones.items():
             if sec > 0:
                 zone_sec_by_name[new_name][zname] += sec
@@ -358,13 +443,32 @@ def main(tracker_file='botsort.yaml'):
         for oid, orec in records.items():
             if oid != tid and names.get(oid) == new_name and orec['status'] == 'inside':
                 if orec['last_seen'] < frame_no:
+                    for zname, sec in zone_sec_by_id[oid].items():
+                        if sec > 0:
+                            zone_sec_by_id[tid][zname] += sec
                     names.pop(oid, None)
                     if fid:
-                        fid.reset_track(oid)
+                        fid.reset(oid)
                     orec['status'] = 'merged'
                     log(t, tid, 'MERGED', f"(replaced stale ID {oid} for {new_name})")
 
         log(t, tid, 'RECOGNIZED', f"(was {old_name})" if old_name else "")
+
+    def _detect_person_name(raw_tid, crop):
+        if fid is None or crop.size == 0:
+            return None, ""
+        voted = fid.vote(raw_tid, crop)
+        if not voted:
+            return None, ""
+        if isinstance(voted, (tuple, list)):
+            pname = voted[0]
+            snote = (
+                f" (sim={voted[1]:.2f})"
+                if len(voted) > 1 and isinstance(voted[1], (int, float))
+                else ""
+            )
+            return pname, snote
+        return voted, ""
 
     cv2.namedWindow("Attendance", cv2.WINDOW_NORMAL)
 
@@ -385,7 +489,7 @@ def main(tracker_file='botsort.yaml'):
             tracker=tracker_file,
             classes=[0],
             persist=True,
-            conf=0.25,
+            conf=0.15,
             iou=0.5,
             verbose=False,
         ))
@@ -394,29 +498,39 @@ def main(tracker_file='botsort.yaml'):
         if r is not None and r.boxes is not None and r.boxes.id is not None:
             xyxy = r.boxes.xyxy.cpu().numpy()
             ids = r.boxes.id.int().cpu().tolist()
-            for (x1, y1, x2, y2), tid in zip(xyxy, ids):
+            for (x1, y1, x2, y2), raw_tid in zip(xyxy, ids):
                 x1, y1, x2, y2 = max(0, int(x1)), max(0, int(y1)), min(W, int(x2)), min(H, int(y2))
                 foot = ((x1 + x2) // 2, y2)
                 d = max_zone_dist(foot, DOOR_ZONES)
+                door_side = (
+                    float(np.dot(np.asarray(foot, dtype=float) - door_center, door_inward))
+                    if door_center is not None
+                    else -1e9
+                )
                 active_dwell = matching_dwell_zones(foot, DWELL_ZONES)
 
+                tid = alias_to_tid.get(raw_tid, raw_tid)
                 rec = records.get(tid)
+                new_track = rec is None
                 if rec is None:
-                    initial = (now_s - t0) <= START_GRACE_SEC
+                    initial = (now_s - t0) <= START_GRACE_SEC and d < -MARGIN
                     rec = dict(
                         born_at=now_s,
                         seen_t=now_s,
                         born_near=(d >= -MARGIN),
                         min_d=d,
                         max_d=d,
+                        prev_d=d,
+                        prev_side=door_side,
                         initial=initial,
-                        status='unconfirmed',
-                        entry_type='',
-                        entered='',
+                        status='inside' if initial else 'unconfirmed',
+                        entry_type='present at start' if initial else '',
+                        entered=t if initial else '',
                         left='',
                         last_seen=frame_no,
                         last_pos=foot,
                         dead=False,
+                        exited_door=False,
                     )
                     records[tid] = rec
                     if not initial:
@@ -432,27 +546,8 @@ def main(tracker_file='botsort.yaml'):
                         if tid in names:
                             zone_sec_by_name[names[tid]][zname] += dt
 
-                # If a track previously marked 'left' re-appears near the door, reset identity & count entry
-                if rec['status'] == 'left' and d >= -MARGIN:
-                    names.pop(tid, None)
-                    if fid:
-                        fid.reset_track(tid)
-                    rec.update(
-                        status='inside',
-                        left='',
-                        entered=t,
-                        entry_type='returned (same ID)',
-                        dead=False,
-                    )
-                    n_in += 1
-                    log(t, tid, 'ENTERED', '(same ID returned)')
-
-                rec['seen_t'] = now_s
-                rec['last_seen'] = frame_no
-                rec['last_pos'] = foot
-                rec['min_d'] = min(rec['min_d'], d)
-                rec['max_d'] = max(rec['max_d'], d)
-                rec['dead'] = False
+                prev_d = rec.get('prev_d', d)
+                prev_side = rec.get('prev_side', door_side)
 
                 # ---- face recognition & periodic re-verification ----
                 should_check = fid is not None and (
@@ -461,28 +556,123 @@ def main(tracker_file='botsort.yaml'):
                 )
                 if should_check and x2 > x1 and y2 > y1:
                     crop = img[y1:y2, x1:x2]
-                    voted = fid.vote(tid, crop)
-                    if voted:
-                        assign_name(tid, voted, t)
+                    person_name, sim_note = _detect_person_name(raw_tid, crop)
+                    if person_name:
+                        assign_name(tid, person_name, t)
+                        if sim_note:
+                            log(t, tid, 'SCORE', sim_note)
+
+                # ---- explicit in/out door-line crossing logic ----
+                near_door = max(prev_d, d) >= -MARGIN
+                crossing_in = (
+                    prev_side < 0.0
+                    and door_side >= 0.0
+                    and near_door
+                ) or (
+                    new_track and not rec['initial'] and d >= 0.0 and door_side >= 0.0
+                )
+                crossing_out = (
+                    prev_side >= 0.0
+                    and door_side < 0.0
+                    and near_door
+                )
+
+                if crossing_in and rec['status'] != 'inside':
+                    person_name = names.get(tid)
+                    if fid is not None and x2 > x1 and y2 > y1:
+                        detected_name, sim_note = _detect_person_name(raw_tid, img[y1:y2, x1:x2])
+                        if detected_name:
+                            person_name = detected_name
+
+                    old_tid = person_to_tid.get(person_name) if person_name else None
+                    if person_name and old_tid is not None and old_tid != tid and old_tid in records:
+                        tid = reassign_to_old_id(raw_tid, old_tid, person_name, t)
+                        rec = records[tid]
+                    elif person_name:
+                        assign_name(tid, person_name, t)
+                        rec.update(
+                            status='inside',
+                            left='',
+                            entered=t,
+                            entry_type='door (old ID)' if old_tid == tid else 'door (new ID)',
+                            dead=False,
+                            exited_door=False,
+                        )
+                    else:
+                        if rec['status'] in ('unconfirmed', 'ignored', 'left') or tid in alias_to_tid.values():
+                            tid = alloc_new_tid()
+                            alias_to_tid[raw_tid] = tid
+                            records[tid] = dict(
+                                born_at=rec['born_at'],
+                                seen_t=now_s,
+                                born_near=True,
+                                min_d=min(rec['min_d'], d),
+                                max_d=max(rec['max_d'], d),
+                                prev_d=d,
+                                prev_side=door_side,
+                                initial=False,
+                                status='inside',
+                                entry_type='door (new ID)',
+                                entered=t,
+                                left='',
+                                last_seen=frame_no,
+                                last_pos=foot,
+                                dead=False,
+                                exited_door=False,
+                            )
+                            rec = records[tid]
+                        else:
+                            rec.update(
+                                status='inside',
+                                left='',
+                                entered=t,
+                                entry_type='door (new ID)',
+                                dead=False,
+                                exited_door=False,
+                            )
+
+                    rec['status'] = 'inside'
+                    rec['dead'] = False
+                    n_in += 1
+                    log(t, tid, 'ENTERED', f"({person_name or 'new ID'})")
+
+                elif crossing_out and rec['status'] == 'inside':
+                    rec.update(
+                        status='left',
+                        left=t,
+                        dead=False,
+                        exited_door=True,
+                    )
+                    n_out += 1
+                    log(t, tid, 'LEFT', '(crossed door line)')
+                    pname = names.pop(tid, None)
+                    if pname and person_to_tid.get(pname) == tid:
+                        person_to_tid.pop(pname, None)
+                    if fid:
+                        fid.reset(raw_tid)
+                        fid.reset(tid)
+
+                rec['seen_t'] = now_s
+                rec['last_seen'] = frame_no
+                rec['last_pos'] = foot
+                rec['min_d'] = min(rec['min_d'], d)
+                rec['max_d'] = max(rec['max_d'], d)
+                rec['dead'] = False
 
                 if tid in names:
                     attendance[names[tid]]['last'] = t
 
-                # ---- door entry logic ----
-                if rec['status'] == 'unconfirmed' and (now_s - rec['born_at']) >= MIN_AGE_SEC:
-                    moved_inward = (d - rec['min_d']) >= 25 or d >= 0
-                    if rec['initial']:
-                        rec.update(status='inside', entry_type='present at start', entered=t)
-                    elif d >= -MARGIN and moved_inward:
-                        rec.update(status='inside', entry_type='door', entered=t)
-                        n_in += 1
-                        log(t, tid, 'ENTERED')
-                    else:
-                        rec['status'] = 'ignored'
-                        print(
-                            f"[{t}] ID {tid} ignored: d={d:.0f}px, min_d={rec['min_d']:.0f}px, "
-                            f"max_d={rec['max_d']:.0f}px"
-                        )
+                # ---- track outward movement through door ----
+                if rec['status'] == 'inside' and not rec['initial']:
+                    if (
+                        prev_side >= -MARGIN * 0.5
+                        and door_side < prev_side - 15
+                        and door_side < 0
+                    ):
+                        rec['exited_door'] = True
+
+                rec['prev_d'] = d
+                rec['prev_side'] = door_side
 
                 total_z_sec = sum(zone_sec_by_id[tid].values())
                 color = (0, 255, 0) if rec['status'] == 'inside' else (0, 255, 255)
@@ -515,13 +705,29 @@ def main(tracker_file='botsort.yaml'):
             ):
                 rec['dead'] = True
                 d = max_zone_dist(rec['last_pos'], DOOR_ZONES)
-                if d >= -MARGIN:
+                last_side = (
+                    float(np.dot(np.asarray(rec['last_pos'], dtype=float) - door_center, door_inward))
+                    if door_center is not None
+                    else -1e9
+                )
+                if (d >= -MARGIN and last_side < 0) or rec.get('exited_door', False):
                     rec.update(status='left', left=t)
-                    names.pop(tid, None)
+                    pname = names.pop(tid, None)
+                    if pname and person_to_tid.get(pname) == tid:
+                        person_to_tid.pop(pname, None)
                     if fid:
-                        fid.reset_track(tid)
+                        fid.reset(tid)
                     n_out += 1
-                    log(t, tid, 'LEFT')
+                    log(t, tid, 'LEFT', '' if d >= -MARGIN else '(exited through door)')
+                elif EXIT_ANYWHERE:
+                    rec.update(status='left', left=t)
+                    pname = names.pop(tid, None)
+                    if pname and person_to_tid.get(pname) == tid:
+                        person_to_tid.pop(pname, None)
+                    if fid:
+                        fid.reset(tid)
+                    n_out += 1
+                    log(t, tid, 'LEFT', '(lost away from door)')
                 else:
                     print(
                         f"[{t}] ID {tid} lost {-d:.0f}px from the door -> not counted "
@@ -536,12 +742,25 @@ def main(tracker_file='botsort.yaml'):
             cv2.polylines(img, [poly], True, (255, 160, 0), 2)
             cv2.putText(img, zname, tuple(poly[0]), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 160, 0), 2)
 
+        named_list = ", ".join(
+            k[0] if isinstance(k, (tuple, list)) and k else str(k)
+            for k in attendance.keys()
+        ) if attendance else "none"
         cv2.putText(
             img,
             f"Entered: {n_in}  Left: {n_out}  Inside: {n_inside}  Visible: {n_visible}  Named: {len(attendance)}",
             (10, 35),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.9,
+            (255, 255, 255),
+            2,
+        )
+        cv2.putText(
+            img,
+            f"Time: {t}  |  Names: {named_list}",
+            (10, 68),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
             (255, 255, 255),
             2,
         )
@@ -560,7 +779,7 @@ def main(tracker_file='botsort.yaml'):
             + [f"{zn}_seconds" for zn in dwell_names]
         )
         for tid, rec in sorted(records.items()):
-            if rec['status'] in ('inside', 'left', 'merged'):
+            if rec['status'] in ('inside', 'left', 'merged', 'reassigned'):
                 per_z = [round(zone_sec_by_id[tid][zn], 2) for zn in dwell_names]
                 tot_z = round(sum(per_z), 2)
                 w.writerow([
