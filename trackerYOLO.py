@@ -52,14 +52,15 @@ INPUT = (
     or os.path.abspath(os.path.join(SCRIPT_DIR, '..', 'room.mp4'))
 )   # video file or RTSP URL
 ZONES_FILE = os.path.join(SCRIPT_DIR, 'zones.json')
-REDRAW = False             # True = draw door lines & time-spent zones on startup
+REDRAW =False                # True = draw door lines & time-spent zones on startup
 
 USE_FACES = True
 RECOG_EVERY = 4               # check unnamed tracks every N frames
-REVERIFY_EVERY = 12           # re-check named tracks every N frames to catch ID switches
+REVERIFY_EVERY = 16           # re-check named tracks every N frames to catch ID switches
+REVERIFY_MARGIN = 0.12        # extra similarity margin needed to flip an already-named track
 
 LINE_DEADBAND = 25.0          # px perpendicular deadband around door line to prevent jitter
-LINE_PROXIMITY_PX = 140.0     # max distance (px) from foot to door line segment to count crossing
+LINE_PROXIMITY_PX = 200.0     # max distance (px) from foot to door line segment to count crossing
 CROSS_COOLDOWN_SEC = 1.2      # minimum seconds between two crossings on the same track
 EXIT_DISAPPEAR_SEC = 2.5      # seconds unseen after vanishing right at door -> count as LEFT
 EXIT_DISAPPEAR_SIDE_MAX = 80.0  # max inside signed distance (px) from door line when vanishing at door
@@ -67,12 +68,15 @@ MIN_AGE_SEC = 1.8             # seconds a track must live before it is trusted
 LOST_SECONDS = 20.0           # seconds unseen before a person counts as gone (avoid brief pauses)
 START_GRACE_SEC = 8.0         # people first seen inside in this period start "inside"
 DOOR_SIDE_HYSTERESIS = LINE_DEADBAND
+INFERRED_DIRECTION_MIN = 45.0 # cumulative px movement needed to infer exit direction
 
 FACE_THRESH = 0.50            # higher = fewer wrong names
 FACE_VOTES = 3                # matching frames needed in window before a name sticks
 
 YOLO_MODEL = "yolo26n.pt"     # yolov8s.pt is faster if latency spikes
-IMGSZ = 640     #960
+IMGSZ = 640                   # 960
+
+DEBUG_DOOR = True
 
 DOOR_LINES = []               # list[((x1, y1), (x2, y2))]
 DOOR_LINE_SIGN = 1.0          # +1.0 or -1.0 so positive signed distance = inside room
@@ -411,7 +415,19 @@ def update_door_side_state(rec, door_side):
     else:
         observed = 0
 
-    if observed == 0 or observed == previous:
+    if observed == previous:
+        rec['door_side_candidate'] = None
+        rec['door_side_candidate_frames'] = 0
+        return previous, previous
+
+    # If moving from outside (-1) into the threshold deadband (0), advance state to 0
+    if observed == 0 and previous == -1:
+        rec['door_side_candidate'] = None
+        rec['door_side_candidate_frames'] = 0
+        rec['door_side_state'] = 0
+        return previous, 0
+
+    if observed == 0:
         rec['door_side_candidate'] = None
         rec['door_side_candidate_frames'] = 0
         return previous, previous
@@ -423,7 +439,13 @@ def update_door_side_state(rec, door_side):
         rec['door_side_state'] = -1
         return previous, -1
 
-    # Require 2 consecutive frames on inside (+1) to filter out single-frame jitter
+    # Immediate flip to inside (+1) when crossing from outside/deadband near the door
+    if previous <= 0:
+        rec['door_side_candidate'] = None
+        rec['door_side_candidate_frames'] = 0
+        rec['door_side_state'] = 1
+        return previous, 1
+
     if rec.get('door_side_candidate') == observed:
         rec['door_side_candidate_frames'] = rec.get('door_side_candidate_frames', 0) + 1
     else:
@@ -440,8 +462,37 @@ def update_door_side_state(rec, door_side):
     return previous, current
 
 
-def is_confirmed_entry(previous_side_state, current_side_state, near_door):
-    return previous_side_state < 0 and current_side_state > 0 and near_door
+def is_confirmed_entry(previous_side_state, current_side_state, near_door, prev_side=0.0, door_side=0.0):
+    return (
+        previous_side_state <= 0
+        and current_side_state > 0
+        and (near_door or prev_side < -DOOR_SIDE_HYSTERESIS or abs(door_side) < LINE_PROXIMITY_PX * 1.5)
+    )
+
+def update_exit_tracking(rec, prev_side, door_side, near_door):
+    if rec['status'] not in ('inside', 'missing'):
+        return False
+    if near_door:
+        if rec.get('exit_origin_side') is None:
+            rec['exit_origin_side'] = max(prev_side, door_side)
+        elif door_side > rec['exit_origin_side']:
+            rec['exit_origin_side'] = door_side
+    origin = rec.get('exit_origin_side')
+    moved_outward_cumul = (origin is not None) and ((origin - door_side) >= INFERRED_DIRECTION_MIN)
+    moving_outward_step = door_side < prev_side - 2.0
+    moving_inward_step = door_side > prev_side + 5.0
+    if moved_outward_cumul or (moving_outward_step and door_side < DOOR_SIDE_HYSTERESIS):
+        rec['exit_approach'] = True
+    elif moving_inward_step and door_side >= DOOR_SIDE_HYSTERESIS:
+        rec['exit_approach'] = False
+        rec['exit_origin_side'] = door_side
+    elif door_side > DOOR_SIDE_HYSTERESIS * 2:
+        rec['exit_approach'] = False
+        rec['exit_origin_side'] = None
+    if door_side <= -DOOR_SIDE_HYSTERESIS and (near_door or rec.get('exit_approach', False)):
+        rec['exited_door'] = True
+        return True
+    return False
 
 
 def matching_dwell_zones(pt, dwell_map):
@@ -546,6 +597,7 @@ def main(tracker_file='custom_bytetrack.yaml'):
                 dead=False,
                 exited_door=False,
                 exit_approach=False,
+                exit_origin_side=None,
                 last_cross_t=now_s,
             )
             return old_tid
@@ -591,6 +643,7 @@ def main(tracker_file='custom_bytetrack.yaml'):
                 dead=False,
                 exited_door=False,
                 exit_approach=False,
+                exit_origin_side=None,
             )
         else:
             records[old_tid].update(
@@ -602,58 +655,70 @@ def main(tracker_file='custom_bytetrack.yaml'):
                 dead=False,
                 exited_door=False,
                 exit_approach=False,
+                exit_origin_side=None,
             )
 
         log(t, old_tid, 'REASSIGNED', f"(old ID {old_tid} for {person_name} from tracker ID {tracker_tid})")
         return old_tid
 
-    def assign_name(tid, new_name, t):
-        """Bind name and consolidate duplicate IDs for the same person when not both visible."""
+    def assign_name(tid, new_name, t, sim_score=None):
+        """Bind name safely without overwriting active tracks or merging two visible people."""
         old_name = names.get(tid)
         if old_name == new_name:
             person_to_tid[new_name] = tid
+            attendance.setdefault(new_name, {'first': t, 'last': t})['last'] = t
             return
+
+        # Guard against single-frame profile/occlusion flips on an already-named track
+        if old_name and old_name != new_name:
+            if sim_score is None or sim_score < (FACE_THRESH + REVERIFY_MARGIN):
+                return
 
         existing_tid = person_to_tid.get(new_name)
-        if (
-            existing_tid is not None
-            and existing_tid != tid
-            and existing_tid in records
-            and records[existing_tid].get('last_seen', -1) != frame_no
-        ):
-            target_tid = existing_tid
-            for zname, sec in list(zone_sec_by_id[tid].items()):
-                if sec > 0:
-                    zone_sec_by_id[target_tid][zname] += sec
-                    zone_sec_by_name[new_name][zname] += sec
-            zone_sec_by_id.pop(tid, None)
+        if existing_tid is not None and existing_tid != tid and existing_tid in records:
+            existing_age_frames = frame_no - records[existing_tid].get('last_seen', -1)
+            cur_age_frames = frame_no - records.get(tid, {}).get('last_seen', frame_no)
 
-            if old_name and person_to_tid.get(old_name) == tid:
-                person_to_tid.pop(old_name, None)
-            names.pop(tid, None)
+            # Only merge if the existing track is genuinely unseen/stale AND not both visible
+            if existing_age_frames >= 2 and cur_age_frames <= 1:
+                target_tid = existing_tid
+                for zname, sec in list(zone_sec_by_id[tid].items()):
+                    if sec > 0:
+                        zone_sec_by_id[target_tid][zname] += sec
+                        zone_sec_by_name[new_name][zname] += sec
+                zone_sec_by_id.pop(tid, None)
 
-            for k, v in list(alias_to_tid.items()):
-                if v == tid or k == tid:
-                    alias_to_tid[k] = target_tid
-            alias_to_tid[tid] = target_tid
+                if old_name and person_to_tid.get(old_name) == tid:
+                    person_to_tid.pop(old_name, None)
+                names.pop(tid, None)
 
-            if fid:
-                fid.reset(tid)
+                for k, v in list(alias_to_tid.items()):
+                    if v == tid:
+                        alias_to_tid[k] = target_tid
+                alias_to_tid[tid] = target_tid
 
-            if tid in records and records[tid]['status'] not in ('merged', 'reassigned'):
-                records[tid]['status'] = 'merged'
+                if fid:
+                    fid.reset(tid)
 
-            records[target_tid]['seen_t'] = clock()
-            records[target_tid]['last_seen'] = frame_no
-            records[target_tid]['dead'] = False
-            if records[target_tid]['status'] == 'missing':
-                records[target_tid]['status'] = 'inside'
+                if tid in records and records[tid]['status'] not in ('merged', 'reassigned'):
+                    records[tid]['status'] = 'merged'
 
-            names[target_tid] = new_name
-            person_to_tid[new_name] = target_tid
-            attendance.setdefault(new_name, {'first': t, 'last': t})['last'] = t
-            log(t, target_tid, 'MERGED', f"(consolidated ID {tid} into ID {target_tid} for {new_name})")
-            return
+                records[target_tid]['seen_t'] = clock()
+                records[target_tid]['last_seen'] = frame_no
+                records[target_tid]['dead'] = False
+                if records[target_tid]['status'] == 'missing':
+                    records[target_tid]['status'] = 'inside'
+
+                names[target_tid] = new_name
+                person_to_tid[new_name] = target_tid
+                attendance.setdefault(new_name, {'first': t, 'last': t})['last'] = t
+                log(t, target_tid, 'MERGED', f"(consolidated ID {tid} into ID {target_tid} for {new_name})")
+                return
+
+            # If existing_tid is currently visible on screen, keep tid distinct so two people
+            # never share the same ID or label
+            if existing_age_frames <= 1:
+                pass
 
         id_zones = zone_sec_by_id[tid]
         if old_name:
@@ -663,29 +728,27 @@ def main(tracker_file='custom_bytetrack.yaml'):
             if person_to_tid.get(old_name) == tid:
                 person_to_tid.pop(old_name, None)
         names[tid] = new_name
-        person_to_tid[new_name] = tid
+        if existing_tid is None or (frame_no - records.get(existing_tid, {}).get('last_seen', -1)) >= 2:
+            person_to_tid[new_name] = tid
         for zname, sec in id_zones.items():
             if sec > 0:
                 zone_sec_by_name[new_name][zname] += sec
-        attendance.setdefault(new_name, {'first': t, 'last': t})
+        attendance.setdefault(new_name, {'first': t, 'last': t})['last'] = t
 
         log(t, tid, 'RECOGNIZED', f"(was {old_name})" if old_name else "")
 
     def _detect_person_name(raw_tid, crop):
         if fid is None or crop.size == 0:
-            return None, ""
+            return None, "", None
         voted = fid.vote(raw_tid, crop)
         if not voted:
-            return None, ""
+            return None, "", None
         if isinstance(voted, (tuple, list)):
             pname = voted[0]
-            snote = (
-                f" (sim={voted[1]:.2f})"
-                if len(voted) > 1 and isinstance(voted[1], (int, float))
-                else ""
-            )
-            return pname, snote
-        return voted, ""
+            score_val = voted[1] if len(voted) > 1 and isinstance(voted[1], (int, float)) else None
+            snote = f" (sim={score_val:.2f})" if score_val is not None else ""
+            return pname, snote, score_val
+        return voted, "", None
 
     cv2.namedWindow("Attendance", cv2.WINDOW_NORMAL)
 
@@ -754,6 +817,7 @@ def main(tracker_file='custom_bytetrack.yaml'):
                         dead=False,
                         exited_door=False,
                         exit_approach=False,
+                        exit_origin_side=None,
                     )
                     records[tid] = rec
                     if not initial:
@@ -769,22 +833,6 @@ def main(tracker_file='custom_bytetrack.yaml'):
                         if tid in names:
                             zone_sec_by_name[names[tid]][zname] += dt
 
-                previous_side_state, current_side_state = update_door_side_state(rec, door_side)
-
-                crossing_in = False
-                crossing_out = False
-                if DOOR_LINES:
-                    ...
-                    crossing_in = ...
-                    crossing_out = ...
-
-                if near_door or previous_side_state != current_side_state or crossing_in or crossing_out:
-                    print(
-                        f"[{t}] DBG tid={tid} raw={raw_tid} st={rec['status']} "
-                        f"side={door_side:.1f} state={previous_side_state}->{current_side_state} "
-                        f"near={near_door} in={crossing_in} out={crossing_out}"
-                    )     
-
                 # ---- face recognition & periodic re-verification ----
                 should_check = fid is not None and (
                     (tid not in names and frame_no % RECOG_EVERY == 0)
@@ -793,54 +841,43 @@ def main(tracker_file='custom_bytetrack.yaml'):
                 if should_check and x2 > x1 and y2 > y1:
                     head_y2 = max(y1 + 20, y1 + int(0.55 * (y2 - y1)))
                     crop = img[y1:head_y2, x1:x2]
-                    person_name, sim_note = _detect_person_name(raw_tid, crop)
+                    person_name, sim_note, score_val = _detect_person_name(raw_tid, crop)
                     if person_name:
-                        assign_name(tid, person_name, t)
+                        assign_name(tid, person_name, t, sim_score=score_val)
                         if sim_note:
                             log(t, tid, 'SCORE', sim_note)
                         tid = alias_to_tid.get(tid, tid)
                         rec = records[tid]
 
                 # ---- door-line in/out crossing logic ----
+                prev_side = rec.get('prev_side', door_side)
                 previous_side_state, current_side_state = update_door_side_state(rec, door_side)
-
-                # ---- face recognition & periodic re-verification ----
-                # ... (keep existing face recognition block here) ...
-
-                # ---- explicit in/out door-line crossing logic ----
-                crossing_in = False
-                crossing_out = False
-                near_door = max(prev_d, d) >= -MARGIN
-                inferred_exit = update_exit_tracking(rec, prev_side, door_side, near_door)
-                crossing_in = is_confirmed_entry(
-                    rec,
-                    previous_side_state,
-                    current_side_state,
-                    near_door,
-                    door_side,
-                )
-                crossing_out = (
-                    near_door
-                    and (
-                        (previous_side_state > 0 and current_side_state < 0)
-                        or inferred_exit
-                    )
-                )
-
-                if near_door or previous_side_state != current_side_state or crossing_in or crossing_out:
-                    print(
-                        f"[{t}] DBG tid={tid} raw={raw_tid} st={rec['status']} "
-                        f"side={door_side:.1f} state={previous_side_state}->{current_side_state} "
-                        f"near={near_door} in={crossing_in} out={crossing_out}"
-                    )
                 can_cross = (now_s - rec.get('last_cross_t', -1e9)) >= CROSS_COOLDOWN_SEC
-                crossing_in = is_confirmed_entry(previous_side_state, current_side_state, near_door)
-                crossing_out = previous_side_state > 0 and current_side_state < 0 and near_door
+                inferred_exit = update_exit_tracking(rec, prev_side, door_side, near_door)
+                crossing_in = is_confirmed_entry(previous_side_state,current_side_state,near_door,prev_side,door_side,)
+                crossing_out = near_door and (
+                    (previous_side_state > 0 and current_side_state < 0) or inferred_exit
+                )
+
+                if DEBUG_DOOR and (
+                    near_door or previous_side_state != current_side_state):
+                    print(
+                        f"[{t}] DBG tid={tid} st={rec['status']} side={door_side:.1f} "
+                        f"seg={seg_dist:.0f} st_chg={previous_side_state}->{current_side_state} "
+                        f"near={near_door} inf_out={inferred_exit} can_x={can_cross} "
+                        f"in={crossing_in} out={crossing_out}"
+                    )
 
                 if crossing_in and can_cross and rec['status'] in ('unconfirmed', 'left', 'missing'):
                     person_name = names.get(tid)
                     old_tid = person_to_tid.get(person_name) if person_name else None
-                    if person_name and old_tid is not None and old_tid != tid and old_tid in records:
+                    if (
+                        person_name
+                        and old_tid is not None
+                        and old_tid != tid
+                        and old_tid in records
+                        and (frame_no - records[old_tid].get('last_seen', -1)) >= 2
+                    ):
                         tid = reassign_to_old_id(raw_tid, old_tid, person_name, t, now_s)
                         rec = records[tid]
                     elif person_name:
@@ -856,6 +893,7 @@ def main(tracker_file='custom_bytetrack.yaml'):
                             dead=False,
                             exited_door=False,
                             exit_approach=False,
+                            exit_origin_side=None,
                         )
                     else:
                         if rec['status'] in ('unconfirmed', 'ignored', 'left') or tid in alias_to_tid.values():
@@ -884,6 +922,7 @@ def main(tracker_file='custom_bytetrack.yaml'):
                                 dead=False,
                                 exited_door=False,
                                 exit_approach=False,
+                                exit_origin_side=None,
                             )
                             rec = records[tid]
                         else:
@@ -896,6 +935,7 @@ def main(tracker_file='custom_bytetrack.yaml'):
                                 dead=False,
                                 exited_door=False,
                                 exit_approach=False,
+                                exit_origin_side=None,
                             )
 
                     rec['status'] = 'inside'
@@ -904,13 +944,15 @@ def main(tracker_file='custom_bytetrack.yaml'):
                     n_in += 1
                     log(t, tid, 'ENTERED', f"({person_name or 'new ID'})")
 
-                elif crossing_out and can_cross and rec['status'] in ('inside', 'missing'):
+                elif crossing_out and can_cross and rec['status'] in ('inside', 'missing','unconfirmed'):
                     rec.update(
                         status='left',
                         left=t,
                         last_cross_t=now_s,
                         dead=False,
                         exited_door=True,
+                        exit_approach=False,
+                        exit_origin_side=None,
                     )
                     n_out += 1
                     log(t, tid, 'LEFT', '(crossed door line)')
@@ -979,6 +1021,8 @@ def main(tracker_file='custom_bytetrack.yaml'):
                     last_cross_t=now_s,
                     dead=False,
                     exited_door=True,
+                    exit_approach=False,
+                    exit_origin_side=None,
                 )
                 n_out += 1
                 log(t, tid, 'LEFT', f"(disappeared at door, dist={last_seg_dist:.0f}px, side={last_side:.0f}px)")
